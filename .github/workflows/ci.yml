@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    name: Build and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # PINNED ON PURPOSE. The committed dealias.wasm is compared byte-for-byte
+      # below, and rustc emits different (equally correct) code on every
+      # release, so a floating `stable` would fail this job roughly every six
+      # weeks for no real reason. Bump this together with a rebuild:
+      #   bash build.sh && git add dealias.wasm wasm-inline.mjs
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test the solver and FFI
+        run: cargo test
+
+      # The committed dealias.wasm / wasm-inline.mjs are build outputs that
+      # consumers install directly, so a stale artifact would ship silently.
+      # This also asserts the module stays import-free and keeps its exports.
+      - name: Verify the committed artifacts are current
+        run: bash build.sh --check
+
+      - name: Test the JavaScript wrapper
+        run: node --test
+
+      # Guards the claim the README makes. Fails loudly if the module grows,
+      # which on a dependency-free compute kernel means something was pulled in
+      # that should not have been.
+      - name: Size budget
+        run: |
+          bytes=$(wc -c < dealias.wasm)
+          echo "dealias.wasm: $bytes bytes"
+          if [ "$bytes" -gt 98304 ]; then
+            echo "::error::dealias.wasm is $bytes bytes, over the 96 KiB budget."
+            exit 1
+          fi
+
+      - name: Check the package manifest
+        run: npx --yes publint@latest

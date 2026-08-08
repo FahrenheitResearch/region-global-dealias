@@ -1,0 +1,63 @@
+{
+  "name": "region-global-dealias",
+  "version": "0.1.0",
+  "description": "Region-based radar velocity dealiasing for a single sweep — a Py-ART dealias_region_based port, as a dependency-free WebAssembly module",
+  "type": "module",
+  "license": "(MIT OR Apache-2.0) AND BSD-3-Clause",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/FahrenheitResearch/region-global-dealias.git"
+  },
+  "homepage": "https://github.com/FahrenheitResearch/region-global-dealias#readme",
+  "bugs": "https://github.com/FahrenheitResearch/region-global-dealias/issues",
+  "keywords": [
+    "radar",
+    "weather",
+    "nexrad",
+    "velocity",
+    "dealiasing",
+    "dealias",
+    "unfolding",
+    "pyart",
+    "webassembly",
+    "wasm"
+  ],
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.mjs"
+    },
+    "./pool": {
+      "types": "./pool.d.ts",
+      "default": "./pool.mjs"
+    },
+    "./dealias.wasm": {
+      "types": "./dealias.wasm.d.ts",
+      "default": "./dealias.wasm"
+    },
+    "./package.json": "./package.json"
+  },
+  "types": "./index.d.ts",
+  "files": [
+    "index.mjs",
+    "index.d.ts",
+    "pool.mjs",
+    "pool.d.ts",
+    "pool-worker.mjs",
+    "wasm-inline.mjs",
+    "dealias.wasm",
+    "dealias.wasm.d.ts",
+    "README.md",
+    "THIRD-PARTY-NOTICES.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "PYART-LICENSE.txt"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}

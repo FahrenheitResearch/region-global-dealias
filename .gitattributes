@@ -1,0 +1,4 @@
+* text=auto eol=lf
+# dealias.wasm is a committed build output; line-ending normalization would
+# corrupt it.
+*.wasm binary

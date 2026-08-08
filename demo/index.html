@@ -1,0 +1,182 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Region Global dealiasing — WebAssembly demo</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #fff;
+    --fg: #111;
+    --muted: #666;
+    --line: #d8d8d8;
+    --panel: #fafafa;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #131316; --fg: #eee; --muted: #999; --line: #2e2e33; --panel: #1a1a1e; }
+  }
+  body {
+    margin: 0 auto; padding: 2rem 1.25rem; max-width: 62rem;
+    background: var(--bg); color: var(--fg);
+    font: 15px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  h1 { font-size: 1.4rem; margin: 0 0 .35rem; }
+  p.lede { color: var(--muted); margin: 0 0 1.5rem; }
+  .controls { display: flex; flex-wrap: wrap; gap: 1rem; align-items: end; margin-bottom: 1.5rem; }
+  label { display: flex; flex-direction: column; gap: .25rem; font-size: .8rem; color: var(--muted); }
+  input, button {
+    font: inherit; padding: .45rem .7rem;
+    border: 1px solid var(--line); border-radius: 6px;
+    background: var(--panel); color: var(--fg);
+  }
+  button { cursor: pointer; font-weight: 600; }
+  button[disabled] { opacity: .5; cursor: progress; }
+  .panes { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1.25rem; }
+  figure { margin: 0; }
+  figcaption { font-size: .8rem; color: var(--muted); margin-bottom: .4rem; }
+  canvas { width: 100%; height: auto; border: 1px solid var(--line); border-radius: 8px; background: #000; }
+  table { border-collapse: collapse; margin-top: 1.5rem; font-size: .85rem; width: 100%; }
+  th, td { text-align: left; padding: .35rem .75rem .35rem 0; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 500; }
+  td { font-variant-numeric: tabular-nums; }
+  .scale { display: flex; align-items: center; gap: .5rem; font-size: .75rem; color: var(--muted); margin-top: .4rem; }
+  .swatch { height: 10px; flex: 1; border-radius: 2px; background: linear-gradient(to right, #23c552, #147a33, #0a0a0a, #7a1414, #e5484d); }
+</style>
+
+<h1>Region Global velocity dealiasing</h1>
+<p class="lede">
+  A synthetic sweep is folded to the Nyquist velocity below, then unfolded by the
+  WebAssembly module — in a Web Worker, so the page stays responsive.
+</p>
+
+<div class="controls">
+  <label>Nyquist (m/s)<input id="nyquist" type="number" value="18" min="4" max="40" step="0.5" /></label>
+  <label>Peak wind (m/s)<input id="peak" type="number" value="58" min="10" max="150" step="1" /></label>
+  <label>Rays<input id="rays" type="number" value="360" min="16" max="720" step="4" /></label>
+  <label>Gates<input id="gates" type="number" value="400" min="50" max="1200" step="10" /></label>
+  <button id="run">Dealias</button>
+</div>
+
+<div class="panes">
+  <figure>
+    <figcaption>Observed (folded) — what the radar reports</figcaption>
+    <canvas id="before" width="360" height="360"></canvas>
+  </figure>
+  <figure>
+    <figcaption>Dealiased — true wind recovered</figcaption>
+    <canvas id="after" width="360" height="360"></canvas>
+  </figure>
+</div>
+<div class="scale"><span>inbound</span><span class="swatch"></span><span>outbound</span></div>
+
+<table>
+  <tbody>
+    <tr><th>Solve time</th><td id="ms">—</td></tr>
+    <tr><th>Gates with data</th><td id="finite">—</td></tr>
+    <tr><th>Gates unfolded</th><td id="modified">—</td></tr>
+    <tr><th>Largest fold</th><td id="fold">—</td></tr>
+    <tr><th>Sweep closed (seam available)</th><td id="wraps">—</td></tr>
+  </tbody>
+</table>
+
+<script type="module">
+  // The worker is created from a blob so this page works from file:// too.
+  const workerSource = `
+    import { createDealiaser } from "${new URL("../index.mjs", location.href)}";
+    const ready = createDealiaser();
+    self.onmessage = async (event) => {
+      const dealiaser = await ready;
+      const started = performance.now();
+      const { velocity, stats } = dealiaser.dealias(event.data);
+      self.postMessage({ velocity, stats, ms: performance.now() - started }, [velocity.buffer]);
+    };
+  `;
+  const worker = new Worker(
+    URL.createObjectURL(new Blob([workerSource], { type: "text/javascript" })),
+    { type: "module" },
+  );
+
+  const $ = (id) => document.getElementById(id);
+
+  /** Wrap a true velocity into the ±Nyquist window a radar would report. */
+  const foldValue = (value, nyquist) => {
+    const interval = 2 * nyquist;
+    return ((((value + nyquist) % interval) + interval) % interval) - nyquist;
+  };
+
+  /**
+   * A rotating mesocyclone-like couplet superimposed on a radial outflow, so
+   * the field folds repeatedly and in both directions.
+   */
+  function buildSweep(rows, gates, nyquist, peak) {
+    const velocity = new Float32Array(rows * gates);
+    const azimuth = new Float32Array(rows);
+    for (let ray = 0; ray < rows; ray += 1) {
+      const theta = (ray / rows) * 2 * Math.PI;
+      azimuth[ray] = (ray * 360) / rows;
+      for (let gate = 0; gate < gates; gate += 1) {
+        const range = gate / gates;
+        const truth =
+          peak * Math.cos(theta) * Math.sin(range * Math.PI) +
+          0.45 * peak * Math.sin(3 * theta) * range;
+        // A ring of no-data, as a real sweep would have.
+        velocity[ray * gates + gate] =
+          range > 0.62 && range < 0.66 ? Number.NaN : foldValue(truth, nyquist);
+      }
+    }
+    return { velocity, azimuth, nyquist, rows, gates };
+  }
+
+  /** Red/green velocity ramp, drawn as a plan-position indicator. */
+  function draw(canvas, field, rows, gates, limit) {
+    const size = canvas.width;
+    const context = canvas.getContext("2d");
+    const image = context.createImageData(size, size);
+    const half = size / 2;
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const dx = x - half;
+        const dy = y - half;
+        const radius = Math.hypot(dx, dy) / half;
+        const offset = (y * size + x) * 4;
+        if (radius > 1) continue;
+        let angle = Math.atan2(dx, -dy);
+        if (angle < 0) angle += 2 * Math.PI;
+        const ray = Math.min(rows - 1, Math.floor((angle / (2 * Math.PI)) * rows));
+        const gate = Math.min(gates - 1, Math.floor(radius * gates));
+        const value = field[ray * gates + gate];
+        if (!Number.isFinite(value)) continue;
+        const scaled = Math.max(-1, Math.min(1, value / limit));
+        image.data[offset] = scaled > 0 ? Math.round(40 + 215 * scaled) : 10;
+        image.data[offset + 1] = scaled < 0 ? Math.round(40 + 215 * -scaled) : 10;
+        image.data[offset + 2] = 20;
+        image.data[offset + 3] = 255;
+      }
+    }
+    context.putImageData(image, 0, 0);
+  }
+
+  $("run").addEventListener("click", () => {
+    const rows = Number($("rays").value);
+    const gates = Number($("gates").value);
+    const nyquist = Number($("nyquist").value);
+    const peak = Number($("peak").value);
+
+    const sweep = buildSweep(rows, gates, nyquist, peak);
+    draw($("before"), sweep.velocity, rows, gates, nyquist);
+
+    $("run").disabled = true;
+    worker.onmessage = ({ data }) => {
+      draw($("after"), data.velocity, rows, gates, peak);
+      $("ms").textContent = `${data.ms.toFixed(1)} ms`;
+      $("finite").textContent = data.stats.gatesFinite.toLocaleString();
+      $("modified").textContent = data.stats.gatesModified.toLocaleString();
+      $("fold").textContent = `±${data.stats.maxAbsFold}`;
+      $("wraps").textContent = data.stats.wraps ? "yes" : "no — partial sector";
+      $("run").disabled = false;
+    };
+    // Copy the velocities so the "before" panel can be redrawn.
+    worker.postMessage({ ...sweep, velocity: sweep.velocity.slice() });
+  });
+
+  $("run").click();
+</script>
