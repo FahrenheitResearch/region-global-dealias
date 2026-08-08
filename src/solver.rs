@@ -35,7 +35,7 @@
 //! file format. A non-finite velocity means "no data".
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::BinaryHeap;
 
 const INTERVAL_SPLITS: usize = 3;
 const SKIP_BETWEEN_RAYS: usize = 100;
@@ -136,6 +136,59 @@ pub fn dealias_sweep(
         }
     }
     out
+}
+
+/// TEMPORARY profiling hook — phase timings in milliseconds:
+/// [interval_limits, find_regions, edge_sum_and_count, merge_loop].
+#[doc(hidden)]
+pub fn __profile_phases(
+    observed: &[f32],
+    nyq: &[f32],
+    rows: usize,
+    gates: usize,
+    wraps: bool,
+) -> ([f64; 4], usize, usize) {
+    use std::time::Instant;
+    let nvel = sweep_nyquist(nyq).unwrap();
+    let nyquist_interval = 2.0 * nvel;
+
+    let t = Instant::now();
+    let limits = interval_limits(nvel, observed);
+    let t_limits = t.elapsed().as_secs_f64() * 1000.0;
+
+    let t = Instant::now();
+    let (labels, region_sizes) = find_regions(observed, rows, gates, &limits);
+    let t_regions = t.elapsed().as_secs_f64() * 1000.0;
+    let nfeatures = region_sizes.len().saturating_sub(1);
+
+    let t = Instant::now();
+    let edges = edge_sum_and_count(&labels, observed, rows, gates, wraps, nyquist_interval);
+    let t_edges = t.elapsed().as_secs_f64() * 1000.0;
+    let nedges = edges.len();
+
+    let t = Instant::now();
+    let mut regions = RegionTracker::new(region_sizes);
+    let mut edge_tracker = EdgeTracker::new(edges, nfeatures + 1);
+    while let Some((node1, node2, diff, edge_number)) = edge_tracker.pop_edge() {
+        let mut rdiff = round_ties_even_to_i32(diff);
+        let node1_size = regions.get_node_size(node1);
+        let node2_size = regions.get_node_size(node2);
+        let (base_node, merge_node) = if node1_size > node2_size {
+            (node1, node2)
+        } else {
+            rdiff = -rdiff;
+            (node2, node1)
+        };
+        if rdiff != 0 {
+            regions.unwrap_node(merge_node, rdiff);
+            edge_tracker.unwrap_node(merge_node, rdiff);
+        }
+        regions.merge_nodes(base_node, merge_node);
+        edge_tracker.merge_nodes(base_node, merge_node, edge_number);
+    }
+    let t_merge = t.elapsed().as_secs_f64() * 1000.0;
+
+    ([t_limits, t_regions, t_edges, t_merge], nfeatures, nedges)
 }
 
 /// Integer Nyquist fold per gate (0 where unknown or no data).
@@ -395,6 +448,100 @@ struct EdgeAccum {
     nvel_sum: f64,
 }
 
+/// Accumulator keyed on a packed `(label, neighbour)` pair.
+///
+/// This is the hottest structure in the solver — up to four lookups for every
+/// gate on the sweep, so millions per tilt. An ordered map spends
+/// ~log2(regions) tuple comparisons on each one; this is one multiply and a
+/// short linear probe.
+///
+/// Iteration order differs from an ordered map's, which is fine: the only
+/// consumer drains it and sorts by `(neighbour, label)`, and those keys are
+/// unique, so the sort is a total order and the result is identical either way.
+struct EdgeMap {
+    /// `0` marks an empty slot. Real keys pack two labels that are both >= 1,
+    /// so a real key can never be zero.
+    keys: Vec<u64>,
+    vals: Vec<EdgeAccum>,
+    mask: usize,
+    len: usize,
+}
+
+impl EdgeMap {
+    fn with_capacity(slots: usize) -> Self {
+        let n = slots.next_power_of_two().max(1024);
+        Self {
+            keys: vec![0; n],
+            vals: vec![EdgeAccum::default(); n],
+            mask: n - 1,
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn pack(label: i32, neighbor: i32) -> u64 {
+        ((label as u32 as u64) << 32) | (neighbor as u32 as u64)
+    }
+
+    /// Fibonacci hashing: multiply by the golden-ratio constant and take the
+    /// high bits, which mixes both packed halves into the slot index.
+    #[inline(always)]
+    fn slot(&self, key: u64) -> usize {
+        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize & self.mask
+    }
+
+    #[inline]
+    fn entry(&mut self, key: u64) -> &mut EdgeAccum {
+        // Keep the load factor under 70%; linear probing degrades sharply above.
+        if (self.len + 1) * 10 >= self.keys.len() * 7 {
+            self.grow();
+        }
+        let mut i = self.slot(key);
+        loop {
+            let existing = self.keys[i];
+            if existing == key {
+                return &mut self.vals[i];
+            }
+            if existing == 0 {
+                self.keys[i] = key;
+                self.len += 1;
+                return &mut self.vals[i];
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    fn grow(&mut self) {
+        let n = self.keys.len() * 2;
+        let old_keys = std::mem::replace(&mut self.keys, vec![0; n]);
+        let old_vals = std::mem::replace(&mut self.vals, vec![EdgeAccum::default(); n]);
+        self.mask = n - 1;
+        for (key, val) in old_keys.into_iter().zip(old_vals) {
+            if key == 0 {
+                continue;
+            }
+            let mut i = self.slot(key);
+            while self.keys[i] != 0 {
+                i = (i + 1) & self.mask;
+            }
+            self.keys[i] = key;
+            self.vals[i] = val;
+        }
+    }
+
+    /// Occupied entries as `((label, neighbour), accum)`, in unspecified order.
+    fn into_entries(self) -> Vec<((i32, i32), EdgeAccum)> {
+        let mut out = Vec::with_capacity(self.len);
+        for (key, val) in self.keys.into_iter().zip(self.vals) {
+            if key == 0 {
+                continue;
+            }
+            out.push((((key >> 32) as u32 as i32, key as u32 as i32), val));
+        }
+        out
+    }
+}
+
 #[derive(Clone)]
 struct EdgeState {
     alpha: usize,
@@ -411,7 +558,8 @@ fn edge_sum_and_count(
     wraps: bool,
     nyquist_interval: f32,
 ) -> Vec<EdgeState> {
-    let mut acc: BTreeMap<(i32, i32), EdgeAccum> = BTreeMap::new();
+    // Sized for a busy sweep; grows if a pathological field needs more.
+    let mut acc = EdgeMap::with_capacity(1 << 16);
     for row in 0..rows {
         for gate in 0..gates {
             let idx = row * gates + gate;
@@ -460,8 +608,10 @@ fn edge_sum_and_count(
         }
     }
 
-    let mut entries: Vec<_> = acc.into_iter().collect();
-    entries.sort_by_key(|((label, neighbor), _)| (*neighbor, *label));
+    // Restores a deterministic order regardless of how the map laid entries
+    // out. The keys are unique, so this is a total order.
+    let mut entries = acc.into_entries();
+    entries.sort_unstable_by_key(|((label, neighbor), _)| (*neighbor, *label));
 
     let mut edges = Vec::new();
     for ((label, neighbor), edge) in entries {
@@ -478,17 +628,12 @@ fn edge_sum_and_count(
     edges
 }
 
-fn add_directed_edge(
-    acc: &mut BTreeMap<(i32, i32), EdgeAccum>,
-    label: i32,
-    neighbor: i32,
-    vel: f32,
-    nvel: f32,
-) {
+#[inline]
+fn add_directed_edge(acc: &mut EdgeMap, label: i32, neighbor: i32, vel: f32, nvel: f32) {
     if neighbor == label || neighbor == 0 {
         return;
     }
-    let entry = acc.entry((label, neighbor)).or_default();
+    let entry = acc.entry(EdgeMap::pack(label, neighbor));
     entry.count += 1;
     entry.vel_sum += f64::from(vel);
     entry.nvel_sum += f64::from(nvel);
