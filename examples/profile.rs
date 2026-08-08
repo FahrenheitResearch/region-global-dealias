@@ -24,9 +24,8 @@ fn main() {
     let mut best = [f64::MAX; 4];
     let (mut nfeat, mut nedge) = (0, 0);
     for _ in 0..5 {
-        let (t, f, e) = region_global_dealias::solver::__profile_phases(
-            &observed, &resolved, rows, gates, wraps,
-        );
+        let (t, f, e) =
+            region_global_dealias::solver::profile_phases(&observed, &resolved, rows, gates, wraps);
         nfeat = f;
         nedge = e;
         let sum: f64 = t.iter().sum();

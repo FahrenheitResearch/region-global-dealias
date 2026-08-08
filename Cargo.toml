@@ -18,6 +18,11 @@ license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
 # consumers can link it directly.
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Exposes `solver::profile_phases` for `examples/profile.rs`. Not part of the
+# supported API.
+profiling = []
+
 # Intentionally none. The solver works on flat `f32` slices, so it needs no
 # radar format, no threads, and no allocator crate — which is what lets one
 # wasm build run unmodified in every JavaScript runtime.
@@ -31,3 +36,7 @@ strip = true
 # Safe here (and a size win) precisely because wasm32-unknown-unknown has no
 # unwinder: a panic already traps the instance there.
 panic = "abort"
+
+[[example]]
+name = "profile"
+required-features = ["profiling"]

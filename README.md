@@ -1,8 +1,8 @@
 # region-global-dealias
 
 **Radar velocity dealiasing for a single sweep, as a dependency-free
-WebAssembly module.** One function, flat `Float32Array` in and out, ~51 KB
-(21 KB gzipped), no imports, no `wasm-bindgen`, no build step. Runs on Node,
+WebAssembly module.** One function, flat `Float32Array` in and out, ~46 KB
+(19 KB gzipped), no imports, no `wasm-bindgen`, no build step. Runs on Node,
 Deno, Bun, Cloudflare Workers, and in browsers — and as a plain Rust crate.
 
 It solves **one sweep at a time**, so it suits feeds that deliver tilts
@@ -71,27 +71,45 @@ slowest single one, which is the number that matters for a per-tilt feed.
 
 | Volume | Regime | Nyquist | Sweeps | Worst sweep | Whole volume |
 |---|---|---|---:|---:|---:|
-| KTLX 2013-05-20 | Moore EF5 supercell | 26.1 m/s | 14 | **21 ms** | 134 ms |
-| KDLH 2020-01-20 | Clear air, near-empty | 11.6 m/s | 5 | 25 ms | 68 ms |
-| KMBX 2026-01-20 | Clear air, filled | 11.6 m/s | 8 | 50 ms | 195 ms |
-| KBOX 2022-01-29 | Blizzard, stratiform + LLJ | 24.0 m/s | 15 | 60 ms | 197 ms |
-| KEAX 2026-06-09 | Derecho / QLCS | 24.1 m/s | 17 | 61 ms | 416 ms |
-| KTBW 2022-09-28 | Hurricane Ian eyewall | 24.1 m/s | 19 | 63 ms | 429 ms |
-| KUDX 2026-03-05 | Clear air, filled, low SNR | 11.8 m/s | 8 | **78 ms** | 299 ms |
+| KTLX 2013-05-20 | Moore EF5 supercell | 26.1 m/s | 14 | **10.5 ms** | 64 ms |
+| KDLH 2020-01-20 | Clear air, near-empty | 11.6 m/s | 5 | 11.8 ms | 34 ms |
+| KEAX 2026-06-09 | Derecho / QLCS | 24.1 m/s | 17 | 18.5 ms | 144 ms |
+| KBOX 2022-01-29 | Blizzard, stratiform + LLJ | 24.0 m/s | 15 | 19.5 ms | 76 ms |
+| KMBX 2026-01-20 | Clear air, filled | 11.6 m/s | 8 | 19.9 ms | 80 ms |
+| KTBW 2022-09-28 | Hurricane Ian eyewall | 24.1 m/s | 19 | 20.8 ms | 164 ms |
+| KUDX 2026-03-05 | Clear air, filled, low SNR | 11.8 m/s | 8 | **23.2 ms** | 96 ms |
 
-So: **21 ms to 78 ms per sweep**, and a whole volume serially in 0.07–0.43 s.
+So: **10 ms to 23 ms per sweep**, and a whole volume serially in 0.03–0.16 s.
 For a feed delivering tilts seconds apart that is a rounding error. Use
 [the pool](#worker-pool-nodejs) if you need to chew through whole volumes or
 many sites at once.
 
+### Against Py-ART
+
+Same sweep, same defaults, same machine, dealias call only — decode excluded on
+both sides, and Py-ART given an untimed warmup. Both are single-threaded.
+
+| Sweep | Py-ART 2.2.5 (Python) | This port (wasm) | |
+|---|---:|---:|---:|
+| KEAX derecho, 0.86 M gates | 1,531 ms | **19.2 ms** | **80× faster** |
+| KUDX clear air, 0.86 M gates | 2,085 ms | **26.4 ms** | **79× faster** |
+
+With **zero differing folds** on all 720,774 compared gates. Same answers,
+about eighty times faster, and no Python runtime to deploy.
+
+Some of that is the language, but most of it is not: upstream Py-ART still
+rescans its whole edge list on every merge, which is quadratic in the region
+count. Before that was fixed here the gap was ~3×.
+
 What drives the cost is **how much of the scene has returns**, not the Nyquist
 velocity. The three clear-air volumes above all sit near 11.6 m/s and span
-25 ms to 78 ms — the empty one is the cheapest volume in the set and the filled
+12 ms to 23 ms — the empty one is the cheapest volume in the set and the filled
 ones are the most expensive. Low Nyquist alone is not the hard case; low
 Nyquist *with a full boundary layer* is.
 
-Native Rust is only about 1.0–1.5× faster than wasm here, so using the crate
-directly buys less than you might expect.
+Native Rust is about 1.5× faster than wasm here (the 86-sweep corpus solves in
+444 ms native vs 659 ms in wasm), so using the crate directly buys less than
+you might expect.
 
 ### Hostile input
 
@@ -99,7 +117,7 @@ Cost scales with the number of distinct velocity regions, and real weather has
 few of them relative to gate count. Data that is *not* weather — uniform noise,
 a mis-scaled decode — produces orders of magnitude more regions and is
 correspondingly slower: a synthetic pure-noise sweep of 0.86 M gates takes
-~9.5 s versus ~70 ms for real data of the same size. It completes rather than
+~1.0 s versus ~20 ms for real data of the same size. It completes rather than
 hanging, and `rows * gates` is capped at 2²² (4,194,304) so memory stays
 bounded, but **if you accept sweeps from an untrusted source, run them through
 [the pool](#worker-pool-nodejs) with your own timeout** rather than on the
