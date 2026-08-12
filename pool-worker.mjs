@@ -15,11 +15,17 @@ const backlog = [];
 function handle(message) {
   const { id, input } = message;
   try {
-    const { velocity, stats } = dealiaser.dealias(input);
+    const result =
+      message.type === "dealiasRift"
+        ? dealiaser.dealiasRift(input)
+        : dealiaser.dealias(input);
+    const { velocity } = result;
     // The result is ours alone, so hand the buffer over instead of copying it.
-    parentPort.postMessage({ type: "result", id, velocity, stats }, [
-      velocity.buffer,
-    ]);
+    const transfer = [velocity.buffer];
+    if (result.folds) transfer.push(result.folds.buffer);
+    if (result.confidence) transfer.push(result.confidence.buffer);
+    if (result.reasons) transfer.push(result.reasons.buffer);
+    parentPort.postMessage({ type: "result", id, ...result }, transfer);
   } catch (error) {
     parentPort.postMessage({
       type: "error",
@@ -31,7 +37,7 @@ function handle(message) {
 }
 
 parentPort.on("message", (message) => {
-  if (message?.type !== "dealias") return;
+  if (message?.type !== "dealias" && message?.type !== "dealiasRift") return;
   // The pool waits for `ready` before dispatching, but buffering costs nothing
   // and removes the ordering assumption.
   if (dealiaser) handle(message);

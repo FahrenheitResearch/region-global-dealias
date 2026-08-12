@@ -42,6 +42,11 @@
 
 use std::collections::BinaryHeap;
 
+#[path = "local_couplet.rs"]
+mod local_couplet;
+#[path = "rift_vortex.rs"]
+mod rift_vortex;
+
 const INTERVAL_SPLITS: usize = 3;
 const SKIP_BETWEEN_RAYS: usize = 100;
 const SKIP_ALONG_RAY: usize = 100;
@@ -131,9 +136,346 @@ pub fn dealias_sweep(
 ) -> Vec<f32> {
     let resolved = resolve_nyquist(nyq, rows);
     let folds = region_folds(observed, &resolved, rows, gates, sweep_wraps(azimuths));
+    apply_folds(observed, &resolved, &folds, rows, gates)
+}
+
+pub const RIFT_API_VERSION: u32 = 1;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReferenceKind {
+    Caller = 0,
+    Temporal = 1,
+    Vertical = 2,
+    Environmental = 3,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ReferenceField<'a> {
+    pub velocity: &'a [f32],
+    pub quality: Option<&'a [u8]>,
+    pub kind: ReferenceKind,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RiftContext<'a> {
+    pub references: &'a [ReferenceField<'a>],
+    pub reflectivity: Option<&'a [f32]>,
+    pub spectrum_width: Option<&'a [f32]>,
+    pub rho_hv: Option<&'a [f32]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RiftOptions {
+    pub max_abs_fold: u8,
+    pub max_rois: u8,
+    pub max_roi_gates: u32,
+    pub max_total_roi_gates: u32,
+    pub min_confidence: u8,
+    /// Center range of gate zero, in metres. Required by the physically scaled
+    /// automatic wrapped-vortex path; ignored for reference-only refinement.
+    pub first_gate_m: f32,
+    /// Range spacing between adjacent gates, in metres.
+    pub gate_spacing_m: f32,
+    /// Run the single-sweep ambiguity/vortex rescue. Disable this when only
+    /// caller/temporal/vertical/environmental proposals should be considered.
+    pub automatic_single_sweep: bool,
+}
+
+impl Default for RiftOptions {
+    fn default() -> Self {
+        Self {
+            max_abs_fold: 4,
+            max_rois: 4,
+            max_roi_gates: 65_536,
+            max_total_roi_gates: 0,
+            min_confidence: 160,
+            first_gate_m: f32::NAN,
+            gate_spacing_m: f32::NAN,
+            automatic_single_sweep: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RiftError {
+    Dimensions,
+    Length,
+    Limit,
+    Reference,
+}
+
+impl std::fmt::Display for RiftError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Dimensions => "rows and gates must describe a non-empty sweep",
+            Self::Length => "an input array does not match the sweep dimensions",
+            Self::Limit => "a RIFT option exceeds its supported safety limit",
+            Self::Reference => "a reference field is invalid",
+        })
+    }
+}
+
+impl std::error::Error for RiftError {}
+
+pub const RIFT_REASON_RESIDUE_TRIGGER: u16 = 1 << 0;
+pub const RIFT_REASON_BRANCH_UNSTABLE: u16 = 1 << 1;
+pub const RIFT_REASON_TEMPORAL_ANCHOR: u16 = 1 << 2;
+pub const RIFT_REASON_VERTICAL_ANCHOR: u16 = 1 << 3;
+pub const RIFT_REASON_ENVIRONMENTAL_ANCHOR: u16 = 1 << 4;
+pub const RIFT_REASON_CALLER_ANCHOR: u16 = 1 << 5;
+pub const RIFT_REASON_VORTEX_PROPOSAL: u16 = 1 << 6;
+pub const RIFT_REASON_FUSION_ACCEPTED: u16 = 1 << 7;
+pub const RIFT_REASON_CONFLICTING_REFERENCES: u16 = 1 << 8;
+pub const RIFT_REASON_LOW_COVERAGE: u16 = 1 << 9;
+pub const RIFT_REASON_ABSTAINED: u16 = 1 << 10;
+pub const RIFT_REASON_BUDGET_EXCEEDED: u16 = 1 << 11;
+pub const RIFT_REASON_NYQUIST_TRANSITION: u16 = 1 << 12;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RiftStats {
+    pub rois_detected: u32,
+    pub rois_solved: u32,
+    pub rois_accepted: u32,
+    pub gates_refined: u32,
+    pub gates_ambiguous: u32,
+    pub budget_aborts: u32,
+}
+
+/// RIFT output. Unchanged baseline gates have zero confidence and reason bits;
+/// confidence describes only an accepted gate-level refinement.
+#[derive(Clone, Debug)]
+pub struct RiftResult {
+    pub velocity: Vec<f32>,
+    pub folds: Vec<i8>,
+    pub confidence: Vec<u8>,
+    pub reasons: Vec<u16>,
+    pub stats: RiftStats,
+}
+
+/// Region-Initialized Fold Tracking (RIFT-VDA).
+///
+/// The legacy [`dealias_sweep`] remains region-only and byte-compatible. This
+/// opt-in path retains that result as its baseline, then fuses up to four
+/// contextual proposals and an aggressively gated single-sweep rescue.
+pub fn dealias_sweep_rift(
+    observed: &[f32],
+    nyq: &[f32],
+    rows: usize,
+    gates: usize,
+    azimuths: &[f32],
+    context: &RiftContext<'_>,
+    options: RiftOptions,
+) -> Result<RiftResult, RiftError> {
+    let Some(total) = rows.checked_mul(gates).filter(|&total| total > 0) else {
+        return Err(RiftError::Dimensions);
+    };
+    if observed.len() != total || azimuths.len() != rows {
+        return Err(RiftError::Length);
+    }
+    if !(1..=8).contains(&options.max_abs_fold)
+        || !(1..=16).contains(&options.max_rois)
+        || options.max_roi_gates == 0
+        || options.max_roi_gates > 262_144
+        || options.max_total_roi_gates > 262_144
+        || context.references.len() > 4
+        || (options.automatic_single_sweep
+            && (!options.first_gate_m.is_finite()
+                || options.first_gate_m < 0.0
+                || !options.gate_spacing_m.is_finite()
+                || options.gate_spacing_m <= 0.0))
+    {
+        return Err(RiftError::Limit);
+    }
+    for field in [context.reflectivity, context.spectrum_width, context.rho_hv]
+        .into_iter()
+        .flatten()
+    {
+        if field.len() != total {
+            return Err(RiftError::Length);
+        }
+    }
+    for reference in context.references {
+        if reference.velocity.len() != total
+            || reference
+                .quality
+                .is_some_and(|quality| quality.len() != total)
+        {
+            return Err(RiftError::Reference);
+        }
+    }
+
+    let resolved = resolve_nyquist(nyq, rows);
+    let mut folds = region_folds(observed, &resolved, rows, gates, sweep_wraps(azimuths));
+    let mut confidence = vec![0u8; total];
+    let mut reasons = vec![0u16; total];
+    let mut stats = RiftStats::default();
+
+    // References that choose different integer branches at the same gate are
+    // genuinely contradictory evidence.  Do not let call order decide which
+    // one wins: exclude that gate from every contextual proposal and report
+    // the abstention explicitly.
+    let reference_conflicts = conflicting_reference_gates(
+        observed,
+        &resolved,
+        gates,
+        context.references,
+        options.max_abs_fold,
+    );
+    for (reason, &conflict) in reasons.iter_mut().zip(&reference_conflicts) {
+        if conflict {
+            *reason |= RIFT_REASON_CONFLICTING_REFERENCES | RIFT_REASON_ABSTAINED;
+        }
+    }
+
+    // Contextual reference fusion is the first-class proposal path. It is
+    // implemented independently of the single-sweep trigger so a trusted
+    // temporal/caller anchor can split an otherwise indistinguishable region.
+    let mut ordered_references: Vec<&ReferenceField<'_>> = context.references.iter().collect();
+    ordered_references.sort_by_key(|reference| match reference.kind {
+        ReferenceKind::Caller => 0,
+        ReferenceKind::Temporal => 1,
+        ReferenceKind::Vertical => 2,
+        ReferenceKind::Environmental => 3,
+    });
+    for reference in ordered_references {
+        let diagnostics = local_couplet::refine_reference(
+            observed,
+            &resolved,
+            rows,
+            gates,
+            &mut folds,
+            reference.velocity,
+            reference.quality,
+            reference.kind,
+            options,
+            &reference_conflicts,
+            &mut confidence,
+            &mut reasons,
+        );
+        stats.rois_detected = stats
+            .rois_detected
+            .saturating_add(diagnostics.candidates_detected);
+        stats.rois_solved = stats
+            .rois_solved
+            .saturating_add(diagnostics.candidates_authorized);
+        stats.rois_accepted = stats
+            .rois_accepted
+            .saturating_add(diagnostics.components_accepted);
+        stats.gates_refined = stats
+            .gates_refined
+            .saturating_add(diagnostics.gates_refined);
+        stats.budget_aborts = stats
+            .budget_aborts
+            .saturating_add(u32::from(diagnostics.abstain_flags != 0));
+    }
+
+    if options.automatic_single_sweep {
+        if let Some(local_nyquist) = uniform_nyquist(&resolved) {
+            let local = local_couplet::refine_folds(
+                observed,
+                local_nyquist,
+                azimuths,
+                rows,
+                gates,
+                &mut folds,
+                options,
+                &mut confidence,
+                &mut reasons,
+            );
+            stats.rois_detected = stats
+                .rois_detected
+                .saturating_add(local.candidates_detected);
+            stats.rois_solved = stats
+                .rois_solved
+                .saturating_add(local.candidates_authorized);
+            stats.rois_accepted = stats
+                .rois_accepted
+                .saturating_add(local.components_accepted);
+            stats.gates_refined = stats.gates_refined.saturating_add(local.gates_refined);
+            stats.budget_aborts = stats
+                .budget_aborts
+                .saturating_add(u32::from(local.abstain_flags != 0));
+        } else {
+            // The automatic graph cut and vortex fit currently require one
+            // exact fold interval. Keep the region baseline and make this
+            // conservative sweep-level abstention visible to every caller.
+            for (reason, value) in reasons.iter_mut().zip(observed) {
+                if value.is_finite() {
+                    *reason |= RIFT_REASON_NYQUIST_TRANSITION | RIFT_REASON_ABSTAINED;
+                }
+            }
+        }
+    }
+
+    let mut compact_folds = Vec::with_capacity(total);
+    for &fold in &folds {
+        compact_folds.push(i8::try_from(fold).map_err(|_| RiftError::Limit)?);
+    }
+    stats.gates_ambiguous =
+        u32::try_from(reasons.iter().filter(|&&reason| reason != 0).count()).unwrap_or(u32::MAX);
+    // Count refined gates once even when more than one compatible context
+    // source contributed to the same final branch.
+    stats.gates_refined =
+        u32::try_from(confidence.iter().filter(|&&value| value != 0).count()).unwrap_or(u32::MAX);
+    Ok(RiftResult {
+        velocity: apply_folds(observed, &resolved, &folds, rows, gates),
+        folds: compact_folds,
+        confidence,
+        reasons,
+        stats,
+    })
+}
+
+fn conflicting_reference_gates(
+    observed: &[f32],
+    nyquist: &[f32],
+    gates: usize,
+    references: &[ReferenceField<'_>],
+    max_abs_fold: u8,
+) -> Vec<bool> {
+    let mut proposal = vec![None; observed.len()];
+    let mut conflicts = vec![false; observed.len()];
+    for reference in references {
+        for index in 0..observed.len() {
+            if conflicts[index] || reference.quality.is_some_and(|quality| quality[index] == 0) {
+                continue;
+            }
+            let row = index / gates;
+            let n = nyquist.get(row).copied().unwrap_or(f32::NAN);
+            let observed_value = observed[index];
+            let reference_value = reference.velocity[index];
+            if !observed_value.is_finite()
+                || !reference_value.is_finite()
+                || !n.is_finite()
+                || n <= 0.0
+            {
+                continue;
+            }
+            let fold = ((reference_value - observed_value) / (2.0 * n))
+                .round_ties_even()
+                .clamp(-f32::from(max_abs_fold), f32::from(max_abs_fold))
+                as i32;
+            match proposal[index] {
+                Some(previous) if previous != fold => conflicts[index] = true,
+                None => proposal[index] = Some(fold),
+                _ => {}
+            }
+        }
+    }
+    conflicts
+}
+
+fn apply_folds(
+    observed: &[f32],
+    resolved_nyquist: &[f32],
+    folds: &[i32],
+    rows: usize,
+    gates: usize,
+) -> Vec<f32> {
     let mut out = vec![f32::NAN; observed.len()];
     for row in 0..rows {
-        let n = resolved.get(row).copied().unwrap_or(f32::NAN);
+        let n = resolved_nyquist.get(row).copied().unwrap_or(f32::NAN);
         for gate in 0..gates {
             let index = row * gates + gate;
             let Some(&value) = observed.get(index) else {
@@ -317,6 +659,18 @@ fn sweep_nyquist(nyq: &[f32]) -> Option<f32> {
     nyq.iter()
         .copied()
         .find(|value| value.is_finite() && *value > 0.0)
+}
+
+/// Local couplet refinement currently assumes one exact fold interval across
+/// its graph-cut window. Even a small per-ray difference is a transition, not
+/// scalar noise: the automatic path must abstain until a variable-interval cut
+/// has its own regression coverage.
+fn uniform_nyquist(nyq: &[f32]) -> Option<f32> {
+    let first = sweep_nyquist(nyq)?;
+    nyq.iter()
+        .copied()
+        .all(|value| value.is_finite() && value > 0.0 && value.to_bits() == first.to_bits())
+        .then_some(first)
 }
 
 fn interval_limits(nyquist: f32, observed: &[f32]) -> Vec<f32> {
@@ -1316,5 +1670,47 @@ mod tests {
     fn all_no_data_leaves_the_default_splits() {
         let limits = interval_limits(24.0, &[f32::NAN, f32::NAN]);
         assert_eq!(limits.len(), INTERVAL_SPLITS + 1);
+    }
+
+    #[test]
+    fn automatic_nyquist_requires_exactly_one_interval() {
+        assert_eq!(uniform_nyquist(&[25.0, 25.0, 25.0]), Some(25.0));
+
+        let adjacent_float = f32::from_bits(25.0f32.to_bits() + 1);
+        assert_eq!(uniform_nyquist(&[25.0, adjacent_float, 25.0]), None);
+        assert_eq!(uniform_nyquist(&[25.0, f32::NAN, 25.0]), None);
+    }
+
+    #[test]
+    fn automatic_mixed_nyquist_abstention_is_reported_per_finite_gate() {
+        let rows = 4;
+        let gates = 4;
+        let mut observed = vec![0.0; rows * gates];
+        observed[3] = f32::NAN;
+        let mut nyquist = vec![25.0; rows];
+        nyquist[2] = f32::from_bits(25.0f32.to_bits() + 1);
+        let azimuth = [0.0, 0.5, 1.0, 1.5];
+
+        let result = dealias_sweep_rift(
+            &observed,
+            &nyquist,
+            rows,
+            gates,
+            &azimuth,
+            &RiftContext::default(),
+            RiftOptions {
+                first_gate_m: 0.0,
+                gate_spacing_m: 250.0,
+                automatic_single_sweep: true,
+                ..RiftOptions::default()
+            },
+        )
+        .expect("mixed Nyquist is a safe abstention, not an input error");
+
+        let expected = RIFT_REASON_NYQUIST_TRANSITION | RIFT_REASON_ABSTAINED;
+        for (&value, &reason) in observed.iter().zip(&result.reasons) {
+            assert_eq!(reason, if value.is_finite() { expected } else { 0 });
+        }
+        assert_eq!(result.stats.gates_refined, 0);
     }
 }

@@ -46,15 +46,15 @@ jobs:
       - name: Test the JavaScript wrapper
         run: node --test
 
-      # Guards the claim the README makes. Fails loudly if the module grows,
-      # which on a dependency-free compute kernel means something was pulled in
-      # that should not have been.
+      # Guards the documented footprint. RIFT adds an opt-in detector, bounded
+      # graph cut, diagnostics, and reference-field ABI while remaining
+      # dependency-free and import-free.
       - name: Size budget
         run: |
           bytes=$(wc -c < dealias.wasm)
           echo "dealias.wasm: $bytes bytes"
-          if [ "$bytes" -gt 98304 ]; then
-            echo "::error::dealias.wasm is $bytes bytes, over the 96 KiB budget."
+          if [ "$bytes" -gt 225280 ]; then
+            echo "::error::dealias.wasm is $bytes bytes, over the 220 KiB budget."
             exit 1
           fi
 

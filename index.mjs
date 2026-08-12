@@ -5,18 +5,55 @@ import { WASM_BASE64 } from "./wasm-inline.mjs";
 
 /** ABI this wrapper speaks. `createDealiaser` refuses a module that disagrees. */
 export const ABI_VERSION = 1;
+/** Additive RIFT-VDA API version understood by this wrapper. */
+export const RIFT_API_VERSION = 1;
+/** Per-gate reason bits returned by `dealiasRift()`. */
+export const RIFT_REASONS = Object.freeze({
+  RESIDUE_TRIGGER: 1 << 0,
+  BRANCH_UNSTABLE: 1 << 1,
+  TEMPORAL_ANCHOR: 1 << 2,
+  VERTICAL_ANCHOR: 1 << 3,
+  ENVIRONMENTAL_ANCHOR: 1 << 4,
+  CALLER_ANCHOR: 1 << 5,
+  VORTEX_PROPOSAL: 1 << 6,
+  FUSION_ACCEPTED: 1 << 7,
+  CONFLICTING_REFERENCES: 1 << 8,
+  LOW_COVERAGE: 1 << 9,
+  ABSTAINED: 1 << 10,
+  BUDGET_EXCEEDED: 1 << 11,
+  NYQUIST_TRANSITION: 1 << 12,
+});
 
 const BW_OK = 0;
 const ERROR_MESSAGES = {
   [-1]: "a required array was null",
   [-2]: "rows/gates were zero, overflowed, or exceeded the 2^22 (4,194,304) gate ceiling",
   [-3]: "an array was not 4-byte aligned",
-  [-4]: "the module returned an unexpected encoding (version mismatch?)",
+  [-4]: "the RIFT options version or flags are not supported",
+  [-5]: "a RIFT array length does not match the sweep",
+  [-6]: "a RIFT safety budget is outside its supported range",
+  [-7]: "a RIFT reference field or kind is invalid",
+  [-8]: "RIFT input and output memory ranges overlap",
+  [-9]: "automatic RIFT requires finite, physical range geometry",
 };
 
 const BYTES_PER_F32 = 4;
 const STATS_FIELDS = 5;
 const STATS_BYTES = STATS_FIELDS * 4;
+const RIFT_OPTIONS_FIELDS = 12;
+const RIFT_OPTIONS_BYTES = RIFT_OPTIONS_FIELDS * 4;
+const RIFT_STATS_FIELDS = 16;
+const RIFT_STATS_BYTES = RIFT_STATS_FIELDS * 4;
+const BYTES_PER_U16 = 2;
+const MAX_REFERENCES = 4;
+const MAX_RIFT_BUDGET = 262_144;
+const RIFT_FLAG_DISABLE_AUTOMATIC_SINGLE_SWEEP = 1 << 0;
+const REFERENCE_KINDS = {
+  caller: 0,
+  temporal: 1,
+  vertical: 2,
+  environmental: 3,
+};
 /** Mirrors `BW_MAX_GATES` in the Rust module (2^22). */
 const MAX_GATES = 1 << 22;
 
@@ -95,9 +132,35 @@ function asFloat32(value, length, name) {
   return converted;
 }
 
+function asUint8(value, length, name) {
+  if (value == null || typeof value === "string" || typeof value.length !== "number") {
+    throw new DealiasError(`${name} must be a Uint8Array or array-like`);
+  }
+  if (value.length !== length) {
+    throw new DealiasError(`${name} has ${value.length} entries, expected ${length}`);
+  }
+  if (value instanceof Uint8Array) return value;
+  const converted = Uint8Array.from(value);
+  if (converted.length !== length) {
+    throw new DealiasError(
+      `${name} yielded ${converted.length} values, expected ${length}`,
+    );
+  }
+  return converted;
+}
+
 function positiveInt(value, name) {
   if (!Number.isInteger(value) || value <= 0) {
     throw new DealiasError(`${name} must be a positive integer, got ${value}`);
+  }
+  return value;
+}
+
+function boundedInt(value, name, minimum, maximum) {
+  if (!Number.isInteger(value) || value < minimum || value > maximum) {
+    throw new DealiasError(
+      `${name} must be an integer from ${minimum} through ${maximum}, got ${value}`,
+    );
   }
   return value;
 }
@@ -140,6 +203,7 @@ export class Dealiaser {
       nyq: 0,
       out: 0,
       stats: 0,
+      rift: null,
     };
     slots.vel = alloc(slots.velBytes);
     slots.azim = alloc(slots.rayBytes);
@@ -160,6 +224,7 @@ export class Dealiaser {
   #freeSlots() {
     const slots = this.#slots;
     if (!slots) return;
+    this.#freeRiftSlots(slots);
     const { bw_free: free } = this.#exports;
     if (slots.vel) free(slots.vel, slots.velBytes);
     if (slots.azim) free(slots.azim, slots.rayBytes);
@@ -169,11 +234,382 @@ export class Dealiaser {
     this.#slots = null;
   }
 
+  #freeRiftSlots(slots) {
+    const rift = slots.rift;
+    if (!rift) return;
+    const { bw_free: free } = this.#exports;
+    for (const [pointer, bytes] of [
+      [rift.references, rift.referenceBytes],
+      [rift.quality, rift.qualityBytes],
+      [rift.kinds, rift.kindBytes],
+      [rift.reflectivity, rift.reflectivityBytes],
+      [rift.spectrumWidth, rift.spectrumWidthBytes],
+      [rift.rhoHv, rift.rhoHvBytes],
+      [rift.options, RIFT_OPTIONS_BYTES],
+      [rift.folds, slots.total],
+      [rift.confidence, slots.total],
+      [rift.reasons, slots.total * BYTES_PER_U16],
+      [rift.stats, RIFT_STATS_BYTES],
+    ]) {
+      if (pointer) free(pointer, bytes);
+    }
+    slots.rift = null;
+  }
+
+  #ensureRiftSlots(slots, referenceCount, hasQuality, momentMask) {
+    const key = `${referenceCount}:${hasQuality ? 1 : 0}:${momentMask}`;
+    if (slots.rift?.key === key) return slots.rift;
+    this.#freeRiftSlots(slots);
+
+    const { bw_alloc: alloc } = this.#exports;
+    const rift = {
+      key,
+      referenceBytes: referenceCount * slots.velBytes,
+      qualityBytes: hasQuality ? referenceCount * slots.total : 0,
+      kindBytes: referenceCount,
+      reflectivityBytes: momentMask & 1 ? slots.velBytes : 0,
+      spectrumWidthBytes: momentMask & 2 ? slots.velBytes : 0,
+      rhoHvBytes: momentMask & 4 ? slots.velBytes : 0,
+      references: 0,
+      quality: 0,
+      kinds: 0,
+      reflectivity: 0,
+      spectrumWidth: 0,
+      rhoHv: 0,
+      options: 0,
+      folds: 0,
+      confidence: 0,
+      reasons: 0,
+      stats: 0,
+    };
+    const allocate = (bytes) => (bytes === 0 ? 0 : alloc(bytes));
+    rift.references = allocate(rift.referenceBytes);
+    rift.quality = allocate(rift.qualityBytes);
+    rift.kinds = allocate(rift.kindBytes);
+    rift.reflectivity = allocate(rift.reflectivityBytes);
+    rift.spectrumWidth = allocate(rift.spectrumWidthBytes);
+    rift.rhoHv = allocate(rift.rhoHvBytes);
+    rift.options = alloc(RIFT_OPTIONS_BYTES);
+    rift.folds = alloc(slots.total);
+    rift.confidence = alloc(slots.total);
+    rift.reasons = alloc(slots.total * BYTES_PER_U16);
+    rift.stats = alloc(RIFT_STATS_BYTES);
+    slots.rift = rift;
+
+    const required = [
+      [rift.references, rift.referenceBytes],
+      [rift.quality, rift.qualityBytes],
+      [rift.kinds, rift.kindBytes],
+      [rift.reflectivity, rift.reflectivityBytes],
+      [rift.spectrumWidth, rift.spectrumWidthBytes],
+      [rift.rhoHv, rift.rhoHvBytes],
+      [rift.options, RIFT_OPTIONS_BYTES],
+      [rift.folds, slots.total],
+      [rift.confidence, slots.total],
+      [rift.reasons, slots.total * BYTES_PER_U16],
+      [rift.stats, RIFT_STATS_BYTES],
+    ];
+    if (required.some(([pointer, bytes]) => bytes > 0 && !pointer)) {
+      const requested = required.reduce((sum, [, bytes]) => sum + bytes, 0);
+      this.#freeRiftSlots(slots);
+      throw new DealiasError(
+        `could not allocate ${requested / 1024 / 1024} MiB of RIFT buffers`,
+      );
+    }
+    return rift;
+  }
+
   /**
    * Dealias one tilt, writing into `out` when supplied (and allocating a fresh
    * `Float32Array` otherwise). Returns `{ velocity, stats }`.
    */
   dealias(input, out) {
+    const prepared = this.#prepare(input, out);
+    const { rows, gates, total, velocity, azimuth, nyquist, slots } = prepared;
+    const buffer = this.#memory.buffer;
+    new Float32Array(buffer, slots.vel, total).set(velocity);
+    new Float32Array(buffer, slots.azim, rows).set(azimuth);
+    new Float32Array(buffer, slots.nyq, rows).set(nyquist);
+
+    const code = this.#exports.bw_dealias(
+      slots.vel,
+      slots.azim,
+      slots.nyq,
+      rows,
+      gates,
+      slots.out,
+      slots.stats,
+    );
+    if (code !== BW_OK) {
+      throw new DealiasError(
+        ERROR_MESSAGES[code] ?? `dealias failed with code ${code}`,
+        code,
+      );
+    }
+
+    const after = this.#memory.buffer;
+    const result = out ?? new Float32Array(total);
+    result.set(new Float32Array(after, slots.out, total));
+    const raw = new Uint32Array(after, slots.stats, STATS_FIELDS);
+    return {
+      velocity: result,
+      stats: {
+        gatesTotal: raw[0],
+        gatesFinite: raw[1],
+        gatesModified: raw[2],
+        maxAbsFold: raw[3],
+        wraps: raw[4] === 1,
+      },
+    };
+  }
+
+  /**
+   * Dealias one tilt with opt-in gate-resolution RIFT-VDA refinement. Reference
+   * fields supplied in `input.context` must already share the current grid.
+   */
+  dealiasRift(input, out) {
+    const solve = this.#exports.bw_dealias_rift_v1;
+    const version = this.#exports.bw_rift_api_version;
+    if (
+      typeof solve !== "function" ||
+      typeof version !== "function" ||
+      version() !== RIFT_API_VERSION
+    ) {
+      throw new DealiasError("this module does not support the RIFT-VDA v1 API");
+    }
+    const prepared = this.#prepare(input, out);
+    const { rows, gates, total, velocity, azimuth, nyquist, slots } = prepared;
+    const context = input.context ?? {};
+    if (context == null || typeof context !== "object") {
+      throw new DealiasError("context must be an object");
+    }
+    const referenceInputs = context.references ?? [];
+    if (
+      typeof referenceInputs === "string" ||
+      typeof referenceInputs.length !== "number"
+    ) {
+      throw new DealiasError("context.references must be an array-like collection");
+    }
+    if (referenceInputs.length > MAX_REFERENCES) {
+      throw new DealiasError(
+        `context.references has ${referenceInputs.length} fields; at most ${MAX_REFERENCES} are supported`,
+      );
+    }
+    const references = Array.from(referenceInputs, (reference, index) => {
+      if (reference == null || typeof reference !== "object") {
+        throw new DealiasError(`context.references[${index}] must be an object`);
+      }
+      const kind = REFERENCE_KINDS[reference.kind];
+      if (kind === undefined) {
+        throw new DealiasError(
+          `context.references[${index}].kind must be caller, temporal, vertical, or environmental`,
+        );
+      }
+      return {
+        kind,
+        velocity: asFloat32(
+          reference.velocity,
+          total,
+          `context.references[${index}].velocity`,
+        ),
+        quality:
+          reference.quality === undefined
+            ? null
+            : asUint8(
+                reference.quality,
+                total,
+                `context.references[${index}].quality`,
+              ),
+      };
+    });
+    const reflectivity =
+      context.reflectivity === undefined
+        ? null
+        : asFloat32(context.reflectivity, total, "context.reflectivity");
+    const spectrumWidth =
+      context.spectrumWidth === undefined
+        ? null
+        : asFloat32(context.spectrumWidth, total, "context.spectrumWidth");
+    const rhoHv =
+      context.rhoHv === undefined
+        ? null
+        : asFloat32(context.rhoHv, total, "context.rhoHv");
+
+    const requested = input.rift ?? {};
+    if (requested == null || typeof requested !== "object") {
+      throw new DealiasError("rift must be an object");
+    }
+    const options = {
+      maxAbsFold: boundedInt(requested.maxAbsFold ?? 4, "rift.maxAbsFold", 1, 8),
+      maxRois: boundedInt(requested.maxRois ?? 4, "rift.maxRois", 1, 16),
+      maxRoiGates: boundedInt(
+        requested.maxRoiGates ?? 65_536,
+        "rift.maxRoiGates",
+        1,
+        MAX_RIFT_BUDGET,
+      ),
+      maxTotalRoiGates: boundedInt(
+        requested.maxTotalRoiGates ?? 0,
+        "rift.maxTotalRoiGates",
+        0,
+        MAX_RIFT_BUDGET,
+      ),
+      minConfidence: boundedInt(
+        requested.minConfidence ?? 160,
+        "rift.minConfidence",
+        0,
+        255,
+      ),
+      automaticSingleSweep: requested.automaticSingleSweep ?? true,
+      firstGateMeters: requested.firstGateMeters,
+      gateSpacingMeters: requested.gateSpacingMeters,
+    };
+    if (typeof options.automaticSingleSweep !== "boolean") {
+      throw new DealiasError("rift.automaticSingleSweep must be a boolean");
+    }
+    if (
+      options.automaticSingleSweep &&
+      (!Number.isFinite(options.firstGateMeters) ||
+        options.firstGateMeters < 0 ||
+        !Number.isFinite(options.gateSpacingMeters) ||
+        options.gateSpacingMeters <= 0)
+    ) {
+      throw new DealiasError(
+        "rift.firstGateMeters must be finite and non-negative, and rift.gateSpacingMeters must be finite and positive, when automaticSingleSweep is enabled",
+      );
+    }
+
+    const hasQuality = references.some((reference) => reference.quality !== null);
+    const momentMask =
+      (reflectivity ? 1 : 0) | (spectrumWidth ? 2 : 0) | (rhoHv ? 4 : 0);
+    const rift = this.#ensureRiftSlots(
+      slots,
+      references.length,
+      hasQuality,
+      momentMask,
+    );
+    const buffer = this.#memory.buffer;
+    new Float32Array(buffer, slots.vel, total).set(velocity);
+    new Float32Array(buffer, slots.azim, rows).set(azimuth);
+    new Float32Array(buffer, slots.nyq, rows).set(nyquist);
+    references.forEach((reference, index) => {
+      new Float32Array(
+        buffer,
+        rift.references + index * slots.velBytes,
+        total,
+      ).set(reference.velocity);
+    });
+    if (rift.quality) {
+      const quality = new Uint8Array(buffer, rift.quality, rift.qualityBytes);
+      quality.fill(255);
+      references.forEach((reference, index) => {
+        if (reference.quality) {
+          quality.set(reference.quality, index * total);
+        }
+      });
+    }
+    if (rift.kinds) {
+      new Uint8Array(buffer, rift.kinds, references.length).set(
+        references.map((reference) => reference.kind),
+      );
+    }
+    if (reflectivity) {
+      new Float32Array(buffer, rift.reflectivity, total).set(reflectivity);
+    }
+    if (spectrumWidth) {
+      new Float32Array(buffer, rift.spectrumWidth, total).set(spectrumWidth);
+    }
+    if (rhoHv) new Float32Array(buffer, rift.rhoHv, total).set(rhoHv);
+    const encodedOptions = new Uint32Array(
+      buffer,
+      rift.options,
+      RIFT_OPTIONS_FIELDS,
+    );
+    encodedOptions.set([
+      RIFT_OPTIONS_BYTES,
+      options.automaticSingleSweep
+        ? 0
+        : RIFT_FLAG_DISABLE_AUTOMATIC_SINGLE_SWEEP,
+      options.maxAbsFold,
+      options.maxRois,
+      options.maxRoiGates,
+      options.maxTotalRoiGates,
+      options.minConfidence,
+      0,
+      0,
+      0,
+      0,
+      0,
+    ]);
+    const encodedGeometry = new Float32Array(
+      buffer,
+      rift.options,
+      RIFT_OPTIONS_FIELDS,
+    );
+    encodedGeometry[7] = options.firstGateMeters ?? Number.NaN;
+    encodedGeometry[8] = options.gateSpacingMeters ?? Number.NaN;
+
+    const code = solve(
+      slots.vel,
+      slots.azim,
+      slots.nyq,
+      rows,
+      gates,
+      rift.references,
+      rift.quality,
+      rift.kinds,
+      references.length,
+      rift.reflectivity,
+      rift.spectrumWidth,
+      rift.rhoHv,
+      rift.options,
+      slots.out,
+      rift.folds,
+      rift.confidence,
+      rift.reasons,
+      rift.stats,
+    );
+    if (code !== BW_OK) {
+      throw new DealiasError(
+        ERROR_MESSAGES[code] ?? `RIFT dealias failed with code ${code}`,
+        code,
+      );
+    }
+
+    const after = this.#memory.buffer;
+    const result = out ?? new Float32Array(total);
+    result.set(new Float32Array(after, slots.out, total));
+    const raw = new Uint32Array(after, rift.stats, RIFT_STATS_FIELDS);
+    if (raw[0] !== RIFT_STATS_BYTES) {
+      throw new DealiasError(
+        `module returned a ${raw[0]}-byte RIFT stats record; expected ${RIFT_STATS_BYTES}`,
+        -4,
+      );
+    }
+    return {
+      velocity: result,
+      folds: new Int8Array(new Int8Array(after, rift.folds, total)),
+      confidence: new Uint8Array(new Uint8Array(after, rift.confidence, total)),
+      reasons: new Uint16Array(new Uint16Array(after, rift.reasons, total)),
+      stats: {
+        gatesTotal: raw[1],
+        gatesFinite: raw[2],
+        gatesModified: raw[3],
+        maxAbsFold: raw[4],
+        wraps: raw[5] === 1,
+        roisDetected: raw[6],
+        roisSolved: raw[7],
+        roisAccepted: raw[8],
+        gatesRefined: raw[9],
+        gatesAmbiguous: raw[10],
+        budgetAborts: raw[11],
+        reasonFlags: raw[12],
+        abstainFlags: raw[13],
+      },
+    };
+  }
+
+  #prepare(input, out) {
     if (this.#disposed) throw new DealiasError("this Dealiaser was disposed");
 
     const rows = positiveInt(input.rows, "rows");
@@ -205,51 +641,14 @@ export class Dealiaser {
       );
     }
 
-    const slots = this.#ensureSlots(rows, total);
-
-    // Views are taken fresh here and again after the call: `bw_dealias`
-    // allocates internally, and any growth of the WebAssembly memory detaches
-    // every existing view of `memory.buffer`.
-    const buffer = this.#memory.buffer;
-    new Float32Array(buffer, slots.vel, total).set(velocity);
-    new Float32Array(buffer, slots.azim, rows).set(azimuth);
-    new Float32Array(buffer, slots.nyq, rows).set(nyquist);
-
-    const code = this.#exports.bw_dealias(
-      slots.vel,
-      slots.azim,
-      slots.nyq,
+    return {
       rows,
       gates,
-      slots.out,
-      slots.stats,
-    );
-    if (code !== BW_OK) {
-      throw new DealiasError(
-        ERROR_MESSAGES[code] ?? `dealias failed with code ${code}`,
-        code,
-      );
-    }
-
-    const after = this.#memory.buffer;
-    const result = out ?? new Float32Array(total);
-    result.set(new Float32Array(after, slots.out, total));
-    const raw = new Uint32Array(after, slots.stats, STATS_FIELDS);
-
-    return {
-      velocity: result,
-      stats: {
-        gatesTotal: raw[0],
-        gatesFinite: raw[1],
-        gatesModified: raw[2],
-        maxAbsFold: raw[3],
-        /**
-         * Whether the ray order closed a full sweep. `false` means a partial
-         * sector was solved without the wrap-around adjacency between the last
-         * and first ray. See the README's "Sector feeds" note.
-         */
-        wraps: raw[4] === 1,
-      },
+      total,
+      velocity,
+      azimuth,
+      nyquist,
+      slots: this.#ensureSlots(rows, total),
     };
   }
 

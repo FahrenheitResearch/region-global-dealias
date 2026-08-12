@@ -1,4 +1,9 @@
-import type { DealiasInput, DealiasResult } from "./index.js";
+import type {
+  DealiasInput,
+  DealiasResult,
+  RiftInput,
+  RiftResult,
+} from "./index.js";
 
 export interface CreateDealiaserPoolOptions {
   /** Workers to start. Defaults to one per core less one. */
@@ -33,6 +38,11 @@ export declare class DealiaserPool {
     input: DealiasInput,
     options?: PoolDealiasOptions,
   ): Promise<DealiasResult>;
+  /** Dealias one tilt with opt-in RIFT-VDA refinement. */
+  dealiasRift(
+    input: RiftInput,
+    options?: PoolDealiasOptions,
+  ): Promise<RiftResult>;
   /** Terminate every worker. Queued and in-flight jobs reject. */
   destroy(): Promise<void>;
 }

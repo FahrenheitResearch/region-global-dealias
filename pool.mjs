@@ -123,6 +123,15 @@ export class DealiaserPool {
    * you will not read them again.
    */
   dealias(input, options = {}) {
+    return this.#submit("dealias", input, options);
+  }
+
+  /** Dealias one tilt with opt-in RIFT-VDA refinement. */
+  dealiasRift(input, options = {}) {
+    return this.#submit("dealiasRift", input, options);
+  }
+
+  #submit(method, input, options) {
     if (this.#destroyed) {
       return Promise.reject(new DealiasError("this pool was destroyed"));
     }
@@ -132,6 +141,7 @@ export class DealiaserPool {
     return new Promise((resolve, reject) => {
       const job = {
         id: this.#nextId++,
+        method,
         input,
         transfer: !!options.transfer,
         resolve,
@@ -147,8 +157,15 @@ export class DealiaserPool {
 
   #transferListFor(input) {
     const list = [];
-    for (const key of ["velocity", "azimuth", "nyquist"]) {
-      const value = input[key];
+    const values = [input.velocity, input.azimuth, input.nyquist];
+    const context = input.context;
+    if (context) {
+      values.push(context.reflectivity, context.spectrumWidth, context.rhoHv);
+      for (const reference of context.references ?? []) {
+        values.push(reference?.velocity, reference?.quality);
+      }
+    }
+    for (const value of values) {
       if (!ArrayBuffer.isView(value)) continue;
       const buffer = value.buffer;
       // Only a whole, non-shared, non-detached buffer is safely transferable;
@@ -173,7 +190,7 @@ export class DealiaserPool {
     worker.ref();
     try {
       worker.postMessage(
-        { type: "dealias", id: job.id, input: job.input },
+        { type: job.method, id: job.id, input: job.input },
         job.transfer ? this.#transferListFor(job.input) : [],
       );
     } catch (error) {
@@ -207,7 +224,17 @@ export class DealiaserPool {
     this.#pending.delete(message.id);
 
     if (message.type === "result") {
-      entry.job.resolve({ velocity: message.velocity, stats: message.stats });
+      entry.job.resolve(
+        entry.job.method === "dealiasRift"
+          ? {
+              velocity: message.velocity,
+              folds: message.folds,
+              confidence: message.confidence,
+              reasons: message.reasons,
+              stats: message.stats,
+            }
+          : { velocity: message.velocity, stats: message.stats },
+      );
     } else {
       entry.job.reject(new DealiasError(message.message, message.code));
     }

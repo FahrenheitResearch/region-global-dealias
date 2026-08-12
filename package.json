@@ -1,6 +1,6 @@
 {
   "name": "region-global-dealias",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Region-based radar velocity dealiasing for a single sweep — a Py-ART dealias_region_based port, as a dependency-free WebAssembly module",
   "type": "module",
   "license": "(MIT OR Apache-2.0) AND BSD-3-Clause",
@@ -47,6 +47,8 @@
     "wasm-inline.mjs",
     "dealias.wasm",
     "dealias.wasm.d.ts",
+    "region_global_dealias.h",
+    "CHANGELOG.md",
     "README.md",
     "THIRD-PARTY-NOTICES.md",
     "LICENSE-MIT",

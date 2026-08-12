@@ -1,8 +1,8 @@
 # region-global-dealias
 
 **Radar velocity dealiasing for a single sweep, as a dependency-free
-WebAssembly module.** One function, flat `Float32Array` in and out, ~46 KB
-(19 KB gzipped), no imports, no `wasm-bindgen`, no build step. Runs on Node,
+WebAssembly module.** Flat typed arrays in and out, ~207 KB (76 KB gzipped),
+no imports, no `wasm-bindgen`, no consumer build step. Runs on Node,
 Deno, Bun, Cloudflare Workers, and in browsers — and as a plain Rust crate.
 
 It solves **one sweep at a time**, so it suits feeds that deliver tilts
@@ -168,6 +168,75 @@ sweep. Larger requests throw rather than allocate.
 Bad input throws `DealiasError`, which carries a `code` (the module's negative
 return code, or `null` when validation failed in JavaScript).
 
+### Upgrading from v0.1
+
+The existing `dealias()` API and its region-global output are unchanged. Pin
+the new release as usual:
+
+```bash
+npm install github:FahrenheitResearch/region-global-dealias#v0.2.0
+```
+
+No application changes are required unless you want the new refinement path.
+To opt in, call `dealiasRift()` and supply the physical gate geometry shown
+below. Keeping `dealias()` preserves the previous behavior exactly.
+
+### Opt-in gate-resolution refinement (`dealiasRift`)
+
+`dealias()` remains the stable region-global solver and produces the same
+result as before. `dealiasRift()` is an additive, opt-in path for the harder
+case where one connected region contains two different Nyquist branches. It
+runs region-global first, then considers small gate-resolution proposals. An
+automatic single-sweep proposal is applied only when an independent
+wrapped-vortex fit selects the same branch and a bounded fusion cut lowers the
+local energy; otherwise the region-global result is returned unchanged.
+
+```js
+const result = dealiaser.dealiasRift({
+  velocity: observed,
+  azimuth: azimuths,
+  nyquist,
+  rows,
+  gates,
+  rift: {
+    firstGateMeters: 2125, // center range of gate zero
+    gateSpacingMeters: 250,
+  },
+});
+
+result.velocity;   // refined velocity, or the unchanged region-global result
+result.folds;      // final absolute fold per gate
+result.confidence; // nonzero only where a refinement was accepted
+result.reasons;    // per-gate trigger, anchor, acceptance, or abstention flags
+result.stats;      // ordinary stats plus ROI/refinement diagnostics
+```
+
+Physical gate geometry is required when automatic single-sweep refinement is
+enabled. Set `automaticSingleSweep: false` for reference-only refinement. Up
+to four already-projected reference fields may be supplied through
+`context.references`, with kinds `caller`, `temporal`, `vertical`, or
+`environmental`. Reference-driven proposals use their supplied quality and a
+separate bounded fusion step rather than the single-sweep vortex fit.
+Conflicting reference branches abstain rather than depending on input order.
+Non-finite reference gates are absent; optional quality values run from 0 to
+255.
+
+The automatic detector is deliberately conservative. In the current hard-case
+corpus it evaluated 80 low-level cuts from 20 NEXRAD volumes and accepted five
+local corrections (442 gates), while leaving both controls and every tested
+hurricane cut unchanged. Those results demonstrate bounded behavior on that
+corpus, not universal meteorological truth. Mixed per-ray Nyquist transitions
+currently abstain from the automatic vortex fit; reference-driven refinement
+still uses each ray's resolved Nyquist interval.
+
+On a Ryzen 9 9950X3D, native release builds with decode excluded completed the
+five accepted full-sweep refinements in 58-97 ms median per cut. The ordinary
+no-candidate path remains about 12 ms median; RIFT pays the extra model and cut
+cost only after the strict trigger authorizes a compact ROI.
+
+`reflectivity`, `spectrumWidth`, and `rhoHv` are accepted as reserved v1
+context fields but do not currently authorize or reject an automatic proposal.
+
 ### `dealiaser.dispose()`
 
 Releases the module-side scratch buffers. The instance is spent afterwards.
@@ -218,6 +287,17 @@ let unfolded = solver::dealias_sweep(&observed, &nyquist, rows, gates, &azimuths
 
 `solver::region_folds` returns the integer fold per gate if you would rather
 apply them yourself, and `solver::sweep_wraps` exposes the seam test.
+
+## Native C ABI
+
+Cargo also builds a shared library with a plain C ABI. The complete constants,
+structure layouts, nullability rules, and function declarations are in
+[`region_global_dealias.h`](region_global_dealias.h). Existing hosts can keep
+calling `bw_dealias`; opt-in hosts feature-detect `bw_rift_api_version() == 1`
+and call `bw_dealias_rift_v1`.
+
+The legacy ABI version remains 1. RIFT is versioned separately so additive
+refinement work does not break existing native consumers.
 
 ## Runtimes
 

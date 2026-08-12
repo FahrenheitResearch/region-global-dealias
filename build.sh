@@ -53,7 +53,7 @@ node -e '
     process.exit(1);
   }
   const names = new Set(WebAssembly.Module.exports(mod).map((e) => e.name));
-  for (const required of ["memory", "bw_abi_version", "bw_alloc", "bw_free", "bw_dealias"]) {
+  for (const required of ["memory", "bw_abi_version", "bw_rift_api_version", "bw_alloc", "bw_free", "bw_dealias", "bw_dealias_rift_v1"]) {
     if (!names.has(required)) {
       console.error(`error: the module is missing the ${required} export`);
       process.exit(1);

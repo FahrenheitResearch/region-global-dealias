@@ -1,6 +1,6 @@
 [package]
 name = "region-global-dealias"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 # 1.85 for edition 2024; 1.87 for `usize::is_multiple_of`.
 rust-version = "1.87"

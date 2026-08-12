@@ -7,17 +7,15 @@
 //!   cargo run --release --example parity -- --write   # capture a baseline
 //!   cargo run --release --example parity              # check against it
 //!
-//! Baseline lives in `$RGD_BASELINE` (default /tmp/rgd-baseline).
+//! Input dumps live in `$RGD_DUMPS` (default `/tmp/rgd-dumps`). Baselines live
+//! in `$RGD_BASELINE` (default `/tmp/rgd-baseline`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 fn dump_dirs() -> Vec<PathBuf> {
-    let root = std::env::var("RGD_DUMPS").unwrap_or_else(|_| {
-        "/tmp/claude-1000/-home-drew-bowecho-dea/12456cae-783d-4a37-9cd5-d2db7c7bd8da/scratchpad"
-            .into()
-    });
+    let root = std::env::var("RGD_DUMPS").unwrap_or_else(|_| "/tmp/rgd-dumps".into());
     let mut dirs: Vec<PathBuf> = fs::read_dir(&root)
         .expect("dump root")
         .filter_map(|e| e.ok())

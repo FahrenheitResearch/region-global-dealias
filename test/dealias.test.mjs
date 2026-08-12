@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { after, describe, it } from "node:test";
 
-import { ABI_VERSION, DealiasError, createDealiaser } from "../index.mjs";
+import {
+  ABI_VERSION,
+  RIFT_API_VERSION,
+  RIFT_REASONS,
+  DealiasError,
+  createDealiaser,
+} from "../index.mjs";
 import { createDealiaserPool } from "../pool.mjs";
 
 const NYQUIST = 22.5;
@@ -308,6 +314,143 @@ describe("dealias", () => {
   });
 });
 
+describe("dealiasRift", () => {
+  it("returns folds, confidence, reasons, and versioned stats", async () => {
+    const dealiaser = await createDealiaser();
+    assert.equal(RIFT_API_VERSION, 1);
+    assert.equal(RIFT_REASONS.FUSION_ACCEPTED, 128);
+    assert.equal(RIFT_REASONS.NYQUIST_TRANSITION, 4096);
+    const rows = 16;
+    const gates = 64;
+    const total = rows * gates;
+    const input = {
+      velocity: new Float32Array(total).fill(5),
+      azimuth: Float32Array.from(
+        { length: rows },
+        (_, row) => (row * 360) / rows,
+      ),
+      nyquist: NYQUIST,
+      rows,
+      gates,
+    };
+    const result = dealiaser.dealiasRift({
+      ...input,
+      rift: { automaticSingleSweep: false },
+    });
+    assert.ok(result.velocity instanceof Float32Array);
+    assert.ok(result.folds instanceof Int8Array);
+    assert.ok(result.confidence instanceof Uint8Array);
+    assert.ok(result.reasons instanceof Uint16Array);
+    assert.equal(result.velocity.length, total);
+    assert.equal(result.folds.length, total);
+    assert.equal(result.confidence.length, total);
+    assert.equal(result.reasons.length, total);
+    assert.ok(result.folds.every((fold) => fold === 0));
+    assert.ok(result.confidence.every((value) => value === 0));
+    assert.ok(result.reasons.every((value) => value === 0));
+    assert.equal(result.stats.gatesTotal, total);
+    assert.equal(result.stats.gatesRefined, 0);
+    dealiaser.dispose();
+  });
+
+  it("accepts flat caller context and a caller-owned velocity output", async () => {
+    const dealiaser = await createDealiaser();
+    const sweep = foldedSweep(36, 80);
+    const total = sweep.rows * sweep.gates;
+    const reference = new Float32Array(total);
+    const quality = new Uint8Array(total).fill(220);
+    const baseline = dealiaser.dealias(sweep).velocity;
+    reference.set(baseline);
+    const out = new Float32Array(total);
+    const result = dealiaser.dealiasRift(
+      {
+        ...sweep,
+        context: {
+          references: [{ kind: "caller", velocity: reference, quality }],
+          reflectivity: new Float32Array(total).fill(40),
+        },
+        rift: {
+          maxAbsFold: 4,
+          minConfidence: 160,
+          automaticSingleSweep: false,
+        },
+      },
+      out,
+    );
+    assert.equal(result.velocity, out);
+    assert.equal(result.stats.gatesTotal, total);
+    assert.ok(Number.isInteger(result.stats.reasonFlags));
+    dealiaser.dispose();
+  });
+
+  it("reports an automatic Nyquist-transition abstention", async () => {
+    const dealiaser = await createDealiaser();
+    const sweep = foldedSweep(16, 32);
+    const nyquist = new Float32Array(sweep.rows).fill(NYQUIST);
+    nyquist[7] += 0.001;
+    const result = dealiaser.dealiasRift({
+      ...sweep,
+      nyquist,
+      rift: { firstGateMeters: 0, gateSpacingMeters: 250 },
+    });
+    const expected =
+      RIFT_REASONS.NYQUIST_TRANSITION | RIFT_REASONS.ABSTAINED;
+    for (let index = 0; index < result.reasons.length; index += 1) {
+      assert.equal(
+        result.reasons[index],
+        Number.isFinite(sweep.velocity[index]) ? expected : 0,
+      );
+    }
+    assert.equal(result.stats.abstainFlags & expected, expected);
+    assert.equal(result.stats.gatesRefined, 0);
+    dealiaser.dispose();
+  });
+
+  it("validates references and safety budgets before allocating", async () => {
+    const dealiaser = await createDealiaser();
+    const sweep = foldedSweep(16, 32);
+    const total = sweep.rows * sweep.gates;
+    assert.throws(
+      () =>
+        dealiaser.dealiasRift({
+          ...sweep,
+          context: {
+            references: [
+              { kind: "future", velocity: new Float32Array(total) },
+            ],
+          },
+        }),
+      /kind must be caller, temporal, vertical, or environmental/,
+    );
+    assert.throws(
+      () =>
+        dealiaser.dealiasRift({
+          ...sweep,
+          context: {
+            references: [
+              { kind: "temporal", velocity: new Float32Array(3) },
+            ],
+          },
+        }),
+      /velocity has 3 entries/,
+    );
+    assert.throws(
+      () => dealiaser.dealiasRift({ ...sweep, rift: { maxAbsFold: 9 } }),
+      /rift\.maxAbsFold/,
+    );
+    assert.throws(
+      () => dealiaser.dealiasRift(sweep),
+      /firstGateMeters.*gateSpacingMeters/,
+    );
+    const automatic = dealiaser.dealiasRift({
+      ...sweep,
+      rift: { firstGateMeters: 0, gateSpacingMeters: 250 },
+    });
+    assert.equal(automatic.velocity.length, total);
+    dealiaser.dispose();
+  });
+});
+
 describe("createDealiaserPool", () => {
   const pools = [];
   after(async () => {
@@ -342,6 +485,21 @@ describe("createDealiaserPool", () => {
       assert.ok(result.stats.gatesModified > 0);
     });
     assert.equal(pool.pending, 0);
+  });
+
+  it("returns RIFT diagnostics through a worker", async () => {
+    const pool = await createDealiaserPool({ size: 1 });
+    pools.push(pool);
+    const sweep = foldedSweep(16, 64);
+    const result = await pool.dealiasRift({
+      ...sweep,
+      rift: { automaticSingleSweep: false },
+    });
+    assert.ok(result.folds instanceof Int8Array);
+    assert.ok(result.confidence instanceof Uint8Array);
+    assert.ok(result.reasons instanceof Uint16Array);
+    assert.equal(result.folds.length, sweep.rows * sweep.gates);
+    assert.equal(result.stats.gatesTotal, sweep.rows * sweep.gates);
   });
 
   it("transfers input buffers when asked, detaching the caller's arrays", async () => {
